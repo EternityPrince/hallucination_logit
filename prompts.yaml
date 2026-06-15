@@ -1,0 +1,7 @@
+prompts:
+  - id: python_basics
+    text: "Explain what list comprehension is in Python and give a short example."
+  - id: custom_gravity
+    text: "Write a 2-line poetic definition of antigravity."
+  - id: math_puzzle
+    text: "Solve this simple riddle: I am an odd number. Take away one letter and I become even. What number am I?"
