@@ -1,7 +1,8 @@
 import os
 import yaml
 import numpy as np
-from typing import List, Dict, Any, Optional
+import itertools
+from typing import List, Dict, Any, Optional, Iterator
 
 # Configure matplotlib for headless environment
 import matplotlib
@@ -112,31 +113,132 @@ def plot_logit_distribution(logits: np.ndarray, tokenizer, title: str, output_pa
     plt.savefig(output_path, dpi=120, facecolor=fig.get_facecolor(), edgecolor='none')
     plt.close()
 
+def stream_prompts_from_yaml(file_path: str) -> Iterator[Dict[str, Any]]:
+    """
+    Streams prompts from a YAML file iteratively.
+    Supports two formats:
+      Format 1 (Root list):
+        - id: 1
+          text: ...
+      Format 2 (Nested prompts list):
+        prompts:
+          - id: 1
+            text: ...
+    """
+    with open(file_path, 'r', encoding='utf-8') as f:
+        # Detect the format from the first non-empty, non-comment line
+        first_line_starts_with_dash = False
+        first_line_indent = 0
+        
+        lines = []
+        for line in f:
+            lines.append(line)
+            stripped = line.strip()
+            if stripped and not stripped.startswith('#'):
+                if stripped.startswith('-'):
+                    first_line_starts_with_dash = True
+                    first_line_indent = len(line) - len(line.lstrip())
+                break
+        
+        file_iter = itertools.chain(lines, f)
+        current_chunk = []
+        first_indent = None
+        
+        if first_line_starts_with_dash:
+            in_prompts = True
+            prompts_indent = 0
+            first_indent = first_line_indent
+        else:
+            in_prompts = False
+            prompts_indent = 0
+            
+        for line in file_iter:
+            stripped = line.strip()
+            if not stripped or stripped.startswith('#'):
+                continue
+                
+            if not in_prompts:
+                # Look for prompts key: e.g. "prompts:"
+                if stripped.startswith("prompts:"):
+                    in_prompts = True
+                    prompts_indent = len(line) - len(line.lstrip())
+                continue
+            else:
+                # If we are in prompts, check if we have left the prompts block.
+                # (Only if it was a nested list under "prompts:")
+                if not first_line_starts_with_dash:
+                    line_indent = len(line) - len(line.lstrip())
+                    if line_indent <= prompts_indent and not stripped.startswith('-'):
+                        in_prompts = False
+                        if current_chunk:
+                            chunk_str = "".join(current_chunk)
+                            try:
+                                loaded = yaml.safe_load(chunk_str)
+                                if isinstance(loaded, list) and loaded:
+                                    yield loaded[0]
+                                elif isinstance(loaded, dict):
+                                    yield loaded
+                            except Exception as e:
+                                print(f"Warning: Failed to parse YAML chunk: {e}")
+                            current_chunk = []
+                        continue
+            
+            lstripped = line.lstrip()
+            if lstripped.startswith('-'):
+                indent = len(line) - len(lstripped)
+                if first_indent is None:
+                    first_indent = indent
+                
+                if indent == first_indent:
+                    if current_chunk:
+                        chunk_str = "".join(current_chunk)
+                        try:
+                            loaded = yaml.safe_load(chunk_str)
+                            if isinstance(loaded, list) and loaded:
+                                yield loaded[0]
+                            elif isinstance(loaded, dict):
+                                yield loaded
+                        except Exception as e:
+                            print(f"Warning: Failed to parse YAML chunk: {e}")
+                        current_chunk = []
+                    current_chunk.append(line)
+                else:
+                    if current_chunk:
+                        current_chunk.append(line)
+            else:
+                if current_chunk:
+                    current_chunk.append(line)
+                    
+        if current_chunk:
+            chunk_str = "".join(current_chunk)
+            try:
+                loaded = yaml.safe_load(chunk_str)
+                if isinstance(loaded, list) and loaded:
+                    yield loaded[0]
+                elif isinstance(loaded, dict):
+                    yield loaded
+            except Exception as e:
+                print(f"Warning: Failed to parse final YAML chunk: {e}")
+
+
 def run_local_inference(
     prompts_file: str = "prompts.yaml",
     output_dir: str = "results",
     model_path: str = "/Users/vladimirkasterin/models/llm/gemma-3-text-4b-it-4bit",
     max_tokens: int = 40
 ) -> List[Dict[str, Any]]:
-    """Loads prompts from a YAML file, runs local generation, and captures states."""
+    """Loads prompts from a YAML file via a memory-efficient iterator and runs generation sequentially."""
     if not os.path.exists(prompts_file):
         raise FileNotFoundError(f"Prompts file not found: {prompts_file}")
         
     os.makedirs(output_dir, exist_ok=True)
     
-    # Load prompts
-    with open(prompts_file, 'r', encoding='utf-8') as f:
-        config = yaml.safe_load(f)
-        
-    prompts_list = config.get("prompts", [])
-    if not prompts_list:
-        print("No prompts found in YAML file.")
-        return []
-        
-    prompts_to_process = []
     results = []
+    generator = None
+    count = 0
     
-    for item in prompts_list:
+    for item in stream_prompts_from_yaml(prompts_file):
+        count += 1
         prompt_id = item.get("id")
         prompt_text = item.get("text")
         
@@ -145,6 +247,8 @@ def run_local_inference(
             continue
             
         output_yaml = os.path.join(output_dir, f"results_{prompt_id}.yaml")
+        loaded_existing = False
+        
         if os.path.exists(output_yaml):
             try:
                 with open(output_yaml, 'r', encoding='utf-8') as f_in:
@@ -170,93 +274,87 @@ def run_local_inference(
                         "plot_full_path": plot_path_full,
                         "hallucination_label": existing_data.get("hallucination_label")
                     })
-                    continue
+                    loaded_existing = True
             except Exception as e:
                 print(f"Warning: Failed to load existing YAML {output_yaml}: {e}. Will re-run.")
-        
-        prompts_to_process.append(item)
-        
-    if not prompts_to_process:
-        print("All local inference results already exist.")
-        return results
-        
-    # Lazy init local LLM
-    generator = AnswerGenerator(provider="local", model_path=model_path)
-    
-    for item in prompts_to_process:
-        prompt_id = item.get("id")
-        prompt_text = item.get("text")
-        
-        print(f"\n--- Processing Prompt: {prompt_id} ---")
-        print(f"Text: {prompt_text}")
-        
-        # 1. Run local generation (internally hooks & performs forward passes)
-        response = generator.generate(prompt_text, max_tokens=max_tokens)
-        tokenizer = generator.backend.tokenizer
-        
-        # Format formatted_prompt (mirror how LocalLLM does it internally)
-        messages = [{"role": "user", "content": prompt_text}]
-        formatted_prompt = tokenizer.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True
-        )
-
-        # 2. Package data
-        prompt_hidden_dict = {f"layer_{i}": array_to_b64(state) for i, state in enumerate(response.prompt_hidden_states)}
-        full_hidden_dict = {f"layer_{i}": array_to_b64(state) for i, state in enumerate(response.hidden_states)}
-        
-        prompt_top = get_top_tokens(response.prompt_logits, tokenizer, k=10)
-        full_top = get_top_tokens(response.logits, tokenizer, k=10)
-        
-        plot_path_prompt = os.path.join(output_dir, f"logit_distribution_{prompt_id}_prompt.png")
-        plot_path_full = os.path.join(output_dir, f"logit_distribution_{prompt_id}_full.png")
-        
-        plot_logit_distribution(
-            response.prompt_logits, tokenizer, 
-            f"Logit Distribution - {prompt_id} (Prompt Only)", 
-            plot_path_prompt
-        )
-        plot_logit_distribution(
-            response.logits, tokenizer, 
-            f"Logit Distribution - {prompt_id} (Full Sequence)", 
-            plot_path_full
-        )
-        
-        result_data = {
-            "prompt_id": prompt_id,
-            "prompt_text": prompt_text,
-            "formatted_prompt": formatted_prompt,
-            "response_text": response.text,
-            "prompt_only": {
-                "top_tokens": prompt_top,
-                "logits_b64": array_to_b64(response.prompt_logits),
-                "hidden_states_b64": prompt_hidden_dict,
-                "plot_image_path": plot_path_prompt
-            },
-            "full_sequence": {
-                "top_tokens": full_top,
-                "logits_b64": array_to_b64(response.logits),
-                "hidden_states_b64": full_hidden_dict,
-                "plot_image_path": plot_path_full
-            }
-        }
-        
-        output_yaml = os.path.join(output_dir, f"results_{prompt_id}.yaml")
-        with open(output_yaml, 'w', encoding='utf-8') as f_out:
-            yaml.dump(result_data, f_out, default_flow_style=False, allow_unicode=True)
+                
+        if not loaded_existing:
+            # Lazy init local LLM
+            if generator is None:
+                generator = AnswerGenerator(provider="local", model_path=model_path)
+                
+            print(f"\n--- Processing Prompt: {prompt_id} ---")
+            print(f"Text: {prompt_text}")
             
-        print(f"Saved results to: {output_yaml}")
-        
-        results.append({
-            "prompt_id": prompt_id,
-            "prompt_text": prompt_text,
-            "response_text": response.text,
-            "prompt_only_top": prompt_top,
-            "full_sequence_top": full_top,
-            "yaml_path": output_yaml,
-            "plot_prompt_path": plot_path_prompt,
-            "plot_full_path": plot_path_full,
-            "hallucination_label": None
-        })
+            # 1. Run local generation (internally hooks & performs forward passes)
+            response = generator.generate(prompt_text, max_tokens=max_tokens)
+            tokenizer = generator.backend.tokenizer
+            
+            # Format formatted_prompt (mirror how LocalLLM does it internally)
+            messages = [{"role": "user", "content": prompt_text}]
+            formatted_prompt = tokenizer.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=True
+            )
+
+            # 2. Package data
+            prompt_hidden_dict = {f"layer_{i}": array_to_b64(state) for i, state in enumerate(response.prompt_hidden_states)}
+            full_hidden_dict = {f"layer_{i}": array_to_b64(state) for i, state in enumerate(response.hidden_states)}
+            
+            prompt_top = get_top_tokens(response.prompt_logits, tokenizer, k=10)
+            full_top = get_top_tokens(response.logits, tokenizer, k=10)
+            
+            plot_path_prompt = os.path.join(output_dir, f"logit_distribution_{prompt_id}_prompt.png")
+            plot_path_full = os.path.join(output_dir, f"logit_distribution_{prompt_id}_full.png")
+            
+            plot_logit_distribution(
+                response.prompt_logits, tokenizer, 
+                f"Logit Distribution - {prompt_id} (Prompt Only)", 
+                plot_path_prompt
+            )
+            plot_logit_distribution(
+                response.logits, tokenizer, 
+                f"Logit Distribution - {prompt_id} (Full Sequence)", 
+                plot_path_full
+            )
+            
+            result_data = {
+                "prompt_id": prompt_id,
+                "prompt_text": prompt_text,
+                "formatted_prompt": formatted_prompt,
+                "response_text": response.text,
+                "prompt_only": {
+                    "top_tokens": prompt_top,
+                    "logits_b64": array_to_b64(response.prompt_logits),
+                    "hidden_states_b64": prompt_hidden_dict,
+                    "plot_image_path": plot_path_prompt
+                },
+                "full_sequence": {
+                    "top_tokens": full_top,
+                    "logits_b64": array_to_b64(response.logits),
+                    "hidden_states_b64": full_hidden_dict,
+                    "plot_image_path": plot_path_full
+                }
+            }
+            
+            with open(output_yaml, 'w', encoding='utf-8') as f_out:
+                yaml.dump(result_data, f_out, default_flow_style=False, allow_unicode=True)
+                
+            print(f"Saved results to: {output_yaml}")
+            
+            results.append({
+                "prompt_id": prompt_id,
+                "prompt_text": prompt_text,
+                "response_text": response.text,
+                "prompt_only_top": prompt_top,
+                "full_sequence_top": full_top,
+                "yaml_path": output_yaml,
+                "plot_prompt_path": plot_path_prompt,
+                "plot_full_path": plot_path_full,
+                "hallucination_label": None
+            })
+            
+    if count == 0:
+        print("No prompts found in YAML file.")
         
     return results
 

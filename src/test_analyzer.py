@@ -28,7 +28,8 @@ from inference import (
     plot_logit_distribution,
     run_local_inference,
     run_judge_evaluation,
-    aggregate_data_to_csv
+    aggregate_data_to_csv,
+    stream_prompts_from_yaml
 )
 from judge import evaluate_hallucination
 from main import main
@@ -385,3 +386,56 @@ def test_main_cli_commands(mock_agg, mock_judge, mock_inference):
         main()
         mock_agg.assert_called_once()
         assert mock_agg.call_args[1]["csv_path"] == "test.csv"
+
+    # Test help command
+    with patch("sys.argv", ["main.py", "help"]), patch("sys.exit") as mock_exit:
+        main()
+        mock_exit.assert_called_once_with(0)
+
+def test_cli_parse_args():
+    from cli import parse_args
+    # Test fallback to pipeline
+    with patch("sys.argv", ["main.py"]):
+        args, _ = parse_args()
+        assert args.command == "pipeline"
+
+    # Test custom command
+    with patch("sys.argv", ["main.py", "generate", "--max-tokens", "10"]):
+        args, _ = parse_args()
+        assert args.command == "generate"
+        assert args.max_tokens == 10
+
+
+def test_stream_prompts_from_yaml(tmp_path):
+    # Test nested structure
+    nested_yaml = tmp_path / "nested.yaml"
+    with open(nested_yaml, "w") as f:
+        f.write("""
+config:
+  dummy: true
+prompts:
+  - id: p1
+    text: "T1"
+  - id: p2
+    text: |
+      T2 line 1
+      T2 line 2
+""")
+    prompts = list(stream_prompts_from_yaml(str(nested_yaml)))
+    assert len(prompts) == 2
+    assert prompts[0] == {"id": "p1", "text": "T1"}
+    assert prompts[1] == {"id": "p2", "text": "T2 line 1\nT2 line 2\n"}
+
+    # Test flat list structure
+    flat_yaml = tmp_path / "flat.yaml"
+    with open(flat_yaml, "w") as f:
+        f.write("""
+- id: p3
+  text: "T3"
+- id: p4
+  text: "T4"
+""")
+    prompts = list(stream_prompts_from_yaml(str(flat_yaml)))
+    assert len(prompts) == 2
+    assert prompts[0] == {"id": "p3", "text": "T3"}
+    assert prompts[1] == {"id": "p4", "text": "T4"}
